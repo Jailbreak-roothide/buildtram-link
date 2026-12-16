@@ -14,8 +14,8 @@ jobs:
             - name: 代码迁出
               uses: actions/checkout@v7
               with:
-                repository: "bggRGjQaUbCoE/PiliPlus"
-                ref: "main"
+                  repository: "bggRGjQaUbCoE/PiliPlus"
+                  ref: "main"
                   fetch-depth: 0
 
             - name: 构建Java环境
