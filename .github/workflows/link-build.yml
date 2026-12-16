@@ -2,6 +2,43 @@ name: Link Build
 
 on:
   workflow_dispatch:
+      inputs:
+          build_android:
+              description: "Build Android"
+              required: false
+              default: true
+              type: boolean
+
+          build_ios:
+              description: "Build iOS"
+              required: false
+              default: true
+              type: boolean
+
+          build_mac:
+              description: "Build Mac"
+              required: false
+              default: true
+              type: boolean
+
+          build_win_x64:
+              description: "Build Win-x64"
+              required: false
+              default: true
+              type: boolean
+
+          build_linux_x64:
+              description: "Build Linux-x64"
+              required: false
+              default: true
+              type: boolean
+
+          tag:
+              description: "tag"
+              required: false
+              default: ""
+              type: string
+
 
 jobs:
     android:
