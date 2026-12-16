@@ -1,0 +1,314 @@
+name: Link Build
+# bt16
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'auto | theos | ipa | apk'
+        required: true
+        default: 'auto'
+      scheme:
+        description: 'Xcode scheme (để trống = tự dò)'
+        required: false
+        default: ''
+      rootless:
+        description: 'deb rootless? 1 = có, 0 = rootful'
+        required: false
+        default: '1'
+      extra_flags:
+        description: 'Cờ thêm (tuỳ chọn)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      kind: ${{ steps.d.outputs.kind }}
+      dir: ${{ steps.d.outputs.dir }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: "roothide/Dopamine-roothide"
+          ref: "3.x"
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Quét source, tự chọn kiểu build
+        id: d
+        env:
+          TARGET: ${{ github.event.inputs.target }}
+        run: |
+          set +e
+          ff() { find . -maxdepth 4 -not -path './.git/*' -not -path '*/node_modules/*' -not -path '*/Pods/*' -not -path '*.xcodeproj/*' -not -path '*/build/*' "$@" 2>/dev/null | head -1; }
+          THEOS_MK=""
+          # ưu tiên Makefile nông nhất (gốc repo trước, thư mục con như prefs/ sau)
+          while IFS= read -r f; do
+            if grep -qi 'theos' "$f"; then THEOS_MK="$f"; break; fi
+          done < <(find . -maxdepth 4 -name Makefile -not -path './.git/*' -not -path '*/node_modules/*' -not -path '*/.theos/*' 2>/dev/null | awk '{n=gsub("/","/"); print n" "$0}' | sort -n | cut -d' ' -f2-)
+          XG=$(ff -name project.yml)
+          XW=$(ff -name '*.xcworkspace')
+          XP=$(find . -maxdepth 4 -name '*.xcodeproj' -not -path './.git/*' -not -path '*/Pods/*' 2>/dev/null | head -1)
+          GR=$(ff -name gradlew)
+          [ -z "$GR" ] && GR=$(ff -name 'settings.gradle*')
+          [ -z "$GR" ] && GR=$(ff -name 'build.gradle*')
+          echo "== tìm thấy:"
+          echo "theos   : ${THEOS_MK:-không}"
+          echo "xcodegen: ${XG:-không}"
+          echo "xcwork  : ${XW:-không}"
+          echo "xcodeproj: ${XP:-không}"
+          echo "gradle  : ${GR:-không}"
+          KIND=""; DIR="."
+          pick_xcode() {
+            if [ -n "$XG" ]; then DIR=$(dirname "$XG");
+            elif [ -n "$XW" ]; then DIR=$(dirname "$XW");
+            elif [ -n "$XP" ]; then DIR=$(dirname "$XP"); fi
+          }
+          case "$TARGET" in
+            theos) [ -n "$THEOS_MK" ] && { KIND=theos; DIR=$(dirname "$THEOS_MK"); } ;;
+            ipa)   if [ -n "$XG$XW$XP" ]; then KIND=xcode; pick_xcode; fi ;;
+            apk)   [ -n "$GR" ] && { KIND=android; DIR=$(dirname "$GR"); } ;;
+            *)
+              if [ -n "$THEOS_MK" ]; then KIND=theos; DIR=$(dirname "$THEOS_MK")
+              elif [ -n "$XG$XW$XP" ]; then KIND=xcode; pick_xcode
+              elif [ -n "$GR" ]; then KIND=android; DIR=$(dirname "$GR")
+              fi ;;
+          esac
+          if [ -z "$KIND" ] && [ "$TARGET" = "ipa" ] && [ -n "$THEOS_MK" ]; then
+            KIND=theos; DIR=$(dirname "$THEOS_MK")
+            echo "::warning::Chọn ipa nhưng source là Theos — build theo Theos"
+          fi
+          if [ -z "$KIND" ] && [ "$TARGET" = "theos" ] && [ -n "$XG$XW$XP" ]; then
+            KIND=xcode; pick_xcode
+            echo "::warning::Chọn theos nhưng source là Xcode — build ra .ipa"
+          fi
+          if [ -z "$KIND" ]; then
+            LIST=$(find . -maxdepth 3 -not -path './.git*' -not -path . | sed 's|^./||' | head -40 | tr '\n' ' ')
+            echo "::error::File đang có trong repo: ${LIST:-(trống)}"
+            echo "::error::Không nhận ra loại project (cần Makefile Theos, project.yml / .xcodeproj, hoặc gradlew / build.gradle). Target đang chọn: ${TARGET:-auto}"
+            exit 1
+          fi
+          echo "== kiểu build: $KIND  | thư mục: $DIR"
+          echo "kind=$KIND" >> "$GITHUB_OUTPUT"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+          echo "### Quét source: **$KIND** (thư mục \`$DIR\`)" >> "$GITHUB_STEP_SUMMARY"
+
+  build-apple:
+    needs: detect
+    if: ${{ needs.detect.outputs.kind == 'theos' || needs.detect.outputs.kind == 'xcode' }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      DIR: ${{ needs.detect.outputs.dir }}
+      KIND: ${{ needs.detect.outputs.kind }}
+      EXTRA: ${{ github.event.inputs.extra_flags }}
+      ROOTLESS: ${{ github.event.inputs.rootless }}
+      SCHEME_IN: ${{ github.event.inputs.scheme }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: "roothide/Dopamine-roothide"
+          ref: "3.x"
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Môi trường
+        run: |
+          sw_vers
+          xcodebuild -version || true
+          mkdir -p "$GITHUB_WORKSPACE/out"
+
+      - name: Cài Theos
+        if: ${{ needs.detect.outputs.kind == 'theos' }}
+        run: |
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+          echo "$HOME/theos/bin" >> "$GITHUB_PATH"
+          brew install ldid 2>/dev/null || true
+
+      - name: Build Theos (.deb / .ipa)
+        if: ${{ needs.detect.outputs.kind == 'theos' }}
+        run: |
+          set -o pipefail
+          cd "$DIR"
+          SCHEME_ENV=""
+          if grep -q 'THEOS_PACKAGE_SCHEME' Makefile; then
+            echo "Makefile tự đặt THEOS_PACKAGE_SCHEME — giữ nguyên"
+          elif grep -q 'STAGING_DIR)/Applications' Makefile; then
+            echo "Makefile tự đóng gói .ipa từ Applications/ — build rootful để đường dẫn staging đúng (bỏ qua công tắc rootless)"
+          elif [ "$ROOTLESS" = "1" ]; then
+            SCHEME_ENV="THEOS_PACKAGE_SCHEME=rootless"
+          fi
+          # Makefile hay ghi cứng THEOS=/var/mobile/theos (build trên máy) — ép về Theos trên runner
+          echo "== make package FINALPACKAGE=1 THEOS=$HOME/theos $SCHEME_ENV $EXTRA"
+          make package FINALPACKAGE=1 THEOS="$HOME/theos" $SCHEME_ENV $EXTRA 2>&1 | tee "$GITHUB_WORKSPACE/out/build.log"
+          cp packages/*.deb "$GITHUB_WORKSPACE/out/" 2>/dev/null || true
+          find . -maxdepth 2 -name '*.ipa' -not -path './.theos/*' -exec cp {} "$GITHUB_WORKSPACE/out/" \;
+          # Theos app: tự đóng .ipa từ thư mục staging nếu Makefile chưa tạo
+          OUT="$GITHUB_WORKSPACE/out"
+          if ! ls "$OUT"/*.ipa >/dev/null 2>&1; then
+            find "$PWD/.theos/_" -type d -path '*/Applications/*.app' 2>/dev/null | while IFS= read -r APP; do
+              NAME=$(basename "$APP" .app); TMP=$(mktemp -d); mkdir "$TMP/Payload"
+              cp -R "$APP" "$TMP/Payload/"
+              (cd "$TMP" && zip -qry "$OUT/$NAME.ipa" Payload)
+              echo "== đã đóng gói $NAME.ipa"
+            done
+          fi
+          if [ "${{ github.event.inputs.target }}" = "ipa" ] && ! ls "$OUT"/*.ipa >/dev/null 2>&1; then
+            echo "::warning::Source Theos này không có app (.app) nên chỉ ra .deb"
+          fi
+          ls -la "$GITHUB_WORKSPACE/out"
+          if ! ls "$GITHUB_WORKSPACE"/out/*.deb "$GITHUB_WORKSPACE"/out/*.ipa >/dev/null 2>&1; then
+            echo "::error::Build xong nhưng không thấy .deb / .ipa"; exit 1
+          fi
+
+      - name: Cài XcodeGen (nếu có project.yml)
+        if: ${{ needs.detect.outputs.kind == 'xcode' }}
+        run: |
+          cd "$DIR"
+          if [ -f project.yml ]; then
+            command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+            xcodegen generate
+          fi
+          ls -d *.xcworkspace *.xcodeproj 2>/dev/null || { echo "::error::Không có .xcodeproj/.xcworkspace"; exit 1; }
+
+      - name: Build app (.ipa không dấu)
+        if: ${{ needs.detect.outputs.kind == 'xcode' }}
+        run: |
+          set -o pipefail
+          cd "$DIR"
+          WS=$(ls -d *.xcworkspace 2>/dev/null | head -1 || true)
+          PJ=$(ls -d *.xcodeproj 2>/dev/null | head -1 || true)
+          if [ -n "$WS" ]; then FLAG="-workspace $WS"; else FLAG="-project $PJ"; fi
+          SCHEME="$SCHEME_IN"
+          if [ -z "$SCHEME" ]; then
+            SCHEME=$(xcodebuild -list -json $FLAG | python3 -c '
+          import sys, json, re
+          d = json.load(sys.stdin)
+          k = d.get("workspace") or d.get("project")
+          sc = k.get("schemes", [])
+          bad = re.compile(r"(ext|widget|test|watch|intent|notification|share|clip)", re.I)
+          name = k.get("name", "")
+          pick = [s for s in sc if s == name] or [s for s in sc if not bad.search(s)] or sc
+          print(pick[0] if pick else "")
+          ')
+          fi
+          echo "== scheme: $SCHEME"
+          xcodebuild $FLAG -scheme "$SCHEME" -sdk iphoneos -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            $EXTRA build 2>&1 | tee "$GITHUB_WORKSPACE/out/build.log"
+
+      - name: Tóm tắt lỗi biên dịch
+        if: ${{ failure() }}
+        run: |
+          LOG="$GITHUB_WORKSPACE/out/build.log"
+          [ -f "$LOG" ] || exit 0
+          grep -E "error:" "$LOG" | sort -u | head -30 | while IFS= read -r L; do echo "::error::$L"; done
+          { echo "### Lỗi biên dịch"; grep -E "error:" "$LOG" | sort -u | head -30 | sed 's/^/- /'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Đóng gói .ipa + kiểm tra extension
+        if: ${{ needs.detect.outputs.kind == 'xcode' }}
+        run: |
+          set -e
+          cd "$DIR"
+          PRODUCTS="build/Build/Products/Release-iphoneos"
+          APP=$(find "$PRODUCTS" -maxdepth 1 -name '*.app' | head -1)
+          if [ -z "$APP" ]; then echo "::error::Không tìm thấy .app trong $PRODUCTS"; ls -la "$PRODUCTS" || true; exit 1; fi
+          NAME=$(basename "$APP" .app)
+          GOT=$(find "$APP/PlugIns" -maxdepth 1 -name '*.appex' 2>/dev/null | wc -l | tr -d ' ')
+          WANT=0
+          for P in *.xcodeproj/project.pbxproj; do
+            [ -f "$P" ] && WANT=$(grep -c 'productType = "com.apple.product-type.app-extension"' "$P" || true)
+          done
+          echo "== $NAME: nhúng $GOT extension (project khai báo $WANT)"
+          ls -la "$APP/PlugIns" 2>/dev/null || echo "(không có PlugIns)"
+          if [ "$WANT" -gt 0 ] && [ "$GOT" -eq 0 ]; then
+            echo "::error::Project có $WANT extension nhưng IPA không nhúng cái nào"; exit 1
+          elif [ "$GOT" -lt "$WANT" ]; then
+            echo "::warning::IPA chỉ nhúng $GOT/$WANT extension"
+          fi
+          echo "### $NAME — $GOT extension nhúng trong IPA" >> "$GITHUB_STEP_SUMMARY"
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry "$GITHUB_WORKSPACE/out/$NAME-unsigned.ipa" Payload
+          ls -la "$GITHUB_WORKSPACE/out"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb
+          path: out/*.deb
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ipa
+          path: out/*.ipa
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: build-log
+          path: out/build.log
+          if-no-files-found: ignore
+
+  build-android:
+    needs: detect
+    if: ${{ needs.detect.outputs.kind == 'android' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      DIR: ${{ needs.detect.outputs.dir }}
+      EXTRA: ${{ github.event.inputs.extra_flags }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: "roothide/Dopamine-roothide"
+          ref: "3.x"
+          submodules: recursive
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Build APK (debug, đã ký sẵn bằng debug key)
+        run: |
+          set -o pipefail
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          cd "$DIR"
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+            ./gradlew assembleDebug --no-daemon $EXTRA 2>&1 | tee "$GITHUB_WORKSPACE/out/build.log"
+          else
+            gradle assembleDebug --no-daemon $EXTRA 2>&1 | tee "$GITHUB_WORKSPACE/out/build.log"
+          fi
+
+      - name: Gom file .apk
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          find "$DIR" -path '*build/outputs/apk/*' -name '*.apk' -exec cp {} out/ \;
+          ls -la out
+          ls out/*.apk >/dev/null 2>&1 || { echo "::error::Không thấy file .apk sau khi build"; exit 1; }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: out/*.apk
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: build-log
+          path: out/build.log
+          if-no-files-found: ignore
